@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#15181b">
+<link rel="manifest" href="manifest.json"><link rel="icon" href="icon.svg">
+<title>Chess clock</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:#15181b;color:#e9e6df;
+ font-family:system-ui,sans-serif;user-select:none;-webkit-user-select:none}
+#clocks{flex:1;display:flex;min-height:0}
+#clocks.swap{flex-direction:row-reverse}
+.side{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;
+ justify-content:center;gap:1vmin;background:#22272b;color:#a3abb0;border:1vmin solid #15181b}
+.side.turn{background:#e9e6df;color:#15181b}
+.side.low .time{color:#ff7a62}
+.side.turn.low .time{color:#b3261e}
+.name{font-size:5vmin;font-weight:600}
+.time{font-size:min(16vw,44vh);line-height:1.1;font-weight:700;font-variant-numeric:tabular-nums}
+.time.long{font-size:min(11vw,44vh)}
+.moves{font-size:4.5vmin}
+.who{font-size:4vmin;min-height:1.3em}
+@media (orientation:portrait){
+ #clocks{flex-direction:column}#clocks.swap{flex-direction:column-reverse}
+ .time{font-size:min(30vw,26vh)}.time.long{font-size:min(21vw,26vh)}}
+#bar{display:flex;align-items:center;gap:2vmin;padding:1vmin 2vmin 2vmin}
+#msg{flex:1;font-size:4vmin}
+#msg.bad{color:#ff9b85}
+button{font:inherit;font-size:18px;min-height:48px;padding:.4em .9em;border-radius:8px;
+ border:1px solid #5b656c;background:#2c3338;color:#e9e6df;white-space:nowrap}
+button.go{background:#e9e6df;color:#15181b}
+dialog{width:min(92vw,560px);border:0;border-radius:12px;background:#2c3338;color:#e9e6df;padding:24px}
+dialog::backdrop{background:#000a}
+h1{font-size:22px;margin:0 0 16px}
+#presets{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.row{display:flex;gap:16px;margin:20px 0 8px}
+label{flex:1;font-size:16px}
+input{display:block;width:100%;font:inherit;font-size:20px;padding:8px;margin-top:4px;border-radius:8px;
+ border:1px solid #5b656c;background:#15181b;color:#e9e6df}
+p{font-size:16px;line-height:1.4;margin:12px 0}
+#err{color:#ff9b85}
+.end{display:flex;justify-content:flex-end;gap:8px}
+@media (orientation:portrait){#bar{flex-wrap:wrap}#msg{flex:1 1 100%}}
+</style></head><body>
+<div id="clocks">
+ <div class="side" id="w"><div class="name">White</div><div class="time">–</div><div class="moves"></div><div class="who"></div></div>
+ <div class="side" id="b"><div class="name">Black</div><div class="time">–</div><div class="moves"></div><div class="who"></div></div>
+</div>
+<div id="bar"><div id="msg" role="status">Tap Connect to find the chess board.</div>
+ <button id="connect" class="go">Connect</button><button id="set" hidden>Set time</button>
+ <button id="swap">Swap sides</button><button id="full">Full screen</button></div>
+<dialog id="dlg"><h1>Time for each player</h1>
+ <div id="presets"></div>
+ <form id="form"><div class="row">
+ <label>Minutes<input id="min" type="number" min="1" max="599" required></label>
+ <label>Seconds added per move<input id="inc" type="number" min="0" max="999" value="0" required></label></div>
+ <p>Both clocks restart at this time, even during a game. They start after White’s first move, and stop while this page is closed.</p>
+ <p id="err" hidden></p>
+ <div class="end"><button type="button" id="cancel">Cancel</button><button class="go">Set clocks</button></div>
+ </form></dialog>
+<script>
+// Talks to the RP2040 through the ESP32's Bluetooth bridge; the messages
+// are described in docs/TABLET_CLOCK.md.
+const SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e',TO_BOARD='6e400002-b5a3-f393-e0a9-e50e24dcca9e',
+ TO_TABLET='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const $=id=>document.getElementById(id),page=document.documentElement,sleep=t=>new Promise(r=>setTimeout(r,t));
+let device,toBoard,state,heard=0;
+
+/* ---- messages */
+function sum(s){let x=0;for(const c of s)x^=c.charCodeAt(0);return x.toString(16).toUpperCase().padStart(2,'0')}
+const wrap=s=>'$'+s+'*'+sum(s)+'\r\n';
+function parse(line){
+ const m=/^\$(CC,.*)\*([0-9A-F]{2})$/.exec(line.trim());
+ if(!m||sum(m[1])!=m[2])return null;
+ const f=m[1].split(',');
+ if(f.length!=14)return null;
+ return {white:+f[1],black:+f[2],side:f[3],running:+f[4],state:f[5],thinking:+f[6],level:+f[7],elo:+f[8],
+  who:f[9],ply:+f[10],last:f[11],base:+f[12],inc:+f[13]}}
+
+/* ---- display */
+function fmt(s){const h=Math.floor(s/3600),m=Math.floor(s/60)%60,p=n=>String(n).padStart(2,'0');
+ return h?h+':'+p(m)+':'+p(s%60):m+':'+p(s%60)}
+const name=c=>c=='w'?'White':'Black';
+function message(d){
+ const other=name(d.side=='w'?'b':'w');
+ const last=d.last=='-'?'':' Last move '+d.last.slice(0,2)+'–'+d.last.slice(2,4)+(d.last[4]?'='+d.last[4].toUpperCase():'')+'.';
+ switch(d.state){
+ case 'mate':return 'Checkmate. '+other+' wins.';
+ case 'time':return name(d.side)+' is out of time. '+other+' wins.';
+ case 'stalemate':return 'Stalemate. The game is a draw.';
+ case 'draw':return 'The game is a draw.';
+ case 'menu':return 'Paused: the board is in options or set-up.'}
+ if(!d.ply)return (d.base?fmt(d.base)+' each'+(d.inc?' + '+d.inc+' s a move':''):'No time limit')+'. White to start.';
+ let t=d.thinking?'Computer is thinking.':!d.running?'Make the computer’s move on the board.':name(d.side)+' to move.';
+ if(d.state=='check')t=name(d.side)+' is in check. '+t;
+ return t+last}
+function say(t,bad){$('msg').textContent=t;$('msg').classList.toggle('bad',!!bad)}
+function show(d){
+ const first=(d.ply%2==0)==(d.side=='w')?0:1; // who moved first (Black, perhaps, after a set-up)
+ for(const [i,c] of ['w','b'].entries()){
+  const e=$(c),s=c=='w'?d.white:d.black,t=e.querySelector('.time');
+  t.textContent=fmt(s);t.classList.toggle('long',s>=3600);
+  e.classList.toggle('turn',d.side==c&&!['mate','time','stalemate','draw'].includes(d.state));
+  e.classList.toggle('low',d.base>0&&s<30);
+  const comp=d.who[i]=='c',n=i==first?Math.ceil(d.ply/2):Math.floor(d.ply/2);
+  e.querySelector('.name').textContent=(comp?'Computer':d.who=='hh'?'Player':'You')+' · '+name(c);
+  e.querySelector('.moves').textContent=n+(n==1?' move':' moves');
+  e.querySelector('.who').textContent=comp?'Level '+d.level+', Elo '+(d.level==1?'below ':'about ')+d.elo:''}
+ say(message(d))}
+
+/* ---- Bluetooth */
+let rest='';
+function received(e){
+ rest+=new TextDecoder().decode(e.target.value);
+ const lines=rest.split('\n');rest=lines.pop().slice(-200);
+ for(const l of lines){const d=parse(l);if(d){state=d;heard=Date.now();show(d)}}}
+let queue=Promise.resolve(); // one Bluetooth write at a time
+function write(s){
+ const to=toBoard;
+ const w=queue.then(()=>{if(!to)throw Error('not connected');return to.writeValueWithResponse(new TextEncoder().encode(s))});
+ queue=w.catch(()=>{});return w}
+async function open(){
+ const s=await(await device.gatt.connect()).getPrimaryService(SERVICE);
+ const from=await s.getCharacteristic(TO_TABLET),to=await s.getCharacteristic(TO_BOARD);
+ rest='';from.addEventListener('characteristicvaluechanged',received);await from.startNotifications();
+ toBoard=to;heard=Date.now();
+ $('connect').hidden=true;$('set').hidden=false;
+ if(!state)say('Connected. Waiting for the chess board.');
+ beat()}
+async function lost(){
+ toBoard=null;say('Bluetooth connection lost. Reconnecting…',true);
+ while(!toBoard){try{await open()}catch(e){await sleep(2000)}}}
+$('connect').onclick=async()=>{
+ if(!navigator.bluetooth){say('This browser can’t use Bluetooth. Open this page in Chrome.',true);return}
+ let d;
+ try{d=await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE]}]})}
+ catch(e){if(e.name!='NotFoundError')say('Bluetooth isn’t available. Check it is on and allowed for Chrome.',true);return}
+ device=d;$('connect').disabled=true;say('Connecting…');
+ try{await open();device.addEventListener('gattserverdisconnected',lost);if(!device.gatt.connected)lost()}
+ catch(e){say('Could not connect. Check the board is on, then try again.',true)}
+ $('connect').disabled=false;awake()};
+// Tells the board the clock is on show. Hidden pages don't count.
+function beat(){if(toBoard&&!document.hidden)write(wrap('HB,1')).catch(()=>{})}
+setInterval(()=>{beat();
+ if(toBoard&&Date.now()-heard>3500)say('No signal from the chess board.',true)},1000);
+
+/* ---- setting the time */
+for(const [m,i] of [[5,0],[5,3],[10,0],[15,10],[30,0],[60,0],[90,30],[120,0]]){
+ const b=document.createElement('button');b.type='button';b.textContent=m+(i?' + '+i+' s':' min');
+ b.onclick=()=>{$('min').value=m;$('inc').value=i};$('presets').append(b)}
+{const b=document.createElement('button');b.type='button';b.textContent='No limit';b.onclick=()=>setTime(0,0);$('presets').append(b)}
+async function setTime(base,inc){
+ $('err').hidden=true;
+ try{
+  await write(wrap('HB,1')+wrap('TC,'+base+','+inc));
+  for(let i=0;i<30;i++){await sleep(100);
+   if(state&&Date.now()-heard<1500&&state.base==base&&state.inc==inc&&(!base||state.white>=base-3)){$('dlg').close();return}}
+  throw 0}
+ catch(e){$('err').textContent='The chess board didn’t accept the time. Check it is on and connected, then try again.';$('err').hidden=false}}
+$('form').onsubmit=e=>{e.preventDefault();setTime(+$('min').value*60,+$('inc').value)};
+$('set').onclick=()=>{$('err').hidden=true;$('dlg').showModal()};
+$('cancel').onclick=()=>$('dlg').close();
+
+/* ---- the screen */
+async function awake(){try{await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){beat();if(device)awake()}});
+function swapped(v){$('clocks').classList.toggle('swap',v);try{localStorage.swap=v?1:''}catch(e){}}
+$('swap').onclick=()=>swapped(!$('clocks').classList.contains('swap'));
+try{swapped(!!localStorage.swap)}catch(e){}
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():page.requestFullscreen();
+if(location.protocol=='https:')navigator.serviceWorker?.register('sw.js');
+</script></body></html>
